@@ -1,4 +1,345 @@
+/// Generic macOS filesystem metadata walker over libSystem `getattrlistbulk(2)`.
+///
+/// One bulk syscall returns a batch of directory entries with their metadata:
+/// the walker counts regular files and sums their allocated size, dedupes
+/// hard-linked inodes by `(dev, inode)` within a walk, counts symlink entries
+/// without ever following them, names unreadable paths, and never reads file
+/// contents. Exclusions and limits are injected by the caller through
+/// `WalkOpts`; no scan policy, classification, or UI vocabulary lives here.
+///
+/// Verified record layout (macOS arm64, Blood 0.0.28):
+/// common attrs requested = `ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_ERROR |
+/// ATTR_CMN_NAME | ATTR_CMN_DEVID | ATTR_CMN_OBJTYPE | ATTR_CMN_FILEID`;
+/// file attrs = `ATTR_FILE_LINKCOUNT | ATTR_FILE_ALLOCSIZE`. Each record is:
+///   u32 length; attribute_set_t returned (20 B); [u32 error when the returned
+///   common bitmap has ATTR_CMN_ERROR]; attrreference name (8 B); u32 devid;
+///   u32 objtype; u64 fileid; u32 linkcount (only when returned file bitmap has
+///   it); i64 allocsize (only when returned file bitmap has it); name bytes.
+/// The attribute_set_t returned bitmap at offset 4 is authoritative: only
+/// attributes whose bits it reports are present in the record (for example a
+/// directory returns fileattr = 0 and no link count / alloc size).
 namespace fsmeta
 
-/// Placeholder — implementation to be filled by the library task.
+const ATTR_CMN_NAME: u32 = 0x00000001u32
+const ATTR_CMN_DEVID: u32 = 0x00000002u32
+const ATTR_CMN_OBJTYPE: u32 = 0x00000008u32
+const ATTR_CMN_FILEID: u32 = 0x02000000u32
+const ATTR_CMN_ERROR: u32 = 0x20000000u32
+const ATTR_CMN_RETURNED_ATTRS: u32 = 0x80000000u32
+const ATTR_FILE_LINKCOUNT: u32 = 0x00000001u32
+const ATTR_FILE_ALLOCSIZE: u32 = 0x00000004u32
+
+const OBJ_VREG: u32 = 1u32
+const OBJ_VDIR: u32 = 2u32
+const OBJ_VLNK: u32 = 5u32
+
+const ATTR_BIT_MAP_COUNT: u16 = 5u16
+const DEFAULT_BUF_SIZE: u64 = 262144u64
+const DEFAULT_MAX_DEPTH: u64 = 400u64
+const DEFAULT_MAX_ERRS: u64 = 24u64
+
+/// `struct attrlist` from `<sys/attr.h>`: 2 + 2 + 4*5 = 24 bytes.
+@repr(C)
+@derive(Copy)
+pub struct AttrList {
+    bitmapcount: u16
+    reserved: u16
+    commonattr: u32
+    volattr: u32
+    dirattr: u32
+    fileattr: u32
+    forkattr: u32
+}
+
+/// Raw `getattrlistbulk(2)` entry point from libSystem.
+pub shareable extern service Sys {
+    /// `int getattrlistbulk(int dirfd, struct attrlist *, void *, size_t, uint64_t)`
+    fn getattrlistbulk(dirfd: i32, alist: AttrList, mut buf: [u8], options: u64) -> i32 fails { std.os.Errno } = "getattrlistbulk"
+}
+
+/// A multi-link inode counted by a walk (its first occurrence within that
+/// walk), keyed by `(dev, fileid)`. Callers that merge several walks can drop
+/// later occurrences of the same `(dev, fileid)` and subtract `alloc` each time.
+@derive(Copy, Eq, std.Json)
+pub struct WalkLink {
+    dev: u64 = 0
+    fileid: u64 = 0
+    alloc: u64 = 0
+}
+
+/// Caller-supplied policy and limits for one walk.
+@derive(Copy)
+pub struct WalkOpts {
+    /// List only the root's immediate entries (never descend). Child directory
+    /// entries are still counted in `BulkOut.dirs`.
+    shallow: bool = false
+    /// Deepest directory depth that may be opened and listed; the root is
+    /// depth 0. Default 400. Directory entries seen at the limit are counted
+    /// in `dirs` but never opened.
+    max_depth: u64 = DEFAULT_MAX_DEPTH
+    /// Size in bytes of the getattrlistbulk buffer, reused for the whole walk.
+    /// 0 selects the default 262144. It must fit at least one record; a buffer
+    /// too small for the next entry makes that syscall fail (`bulk_errors`).
+    buf_size: u64 = DEFAULT_BUF_SIZE
+    /// Maximum number of lines kept in `BulkOut.errs`; 0 keeps none.
+    max_errs: u64 = DEFAULT_MAX_ERRS
+    /// Exclusion predicate called as `(parent_dir, entry_name)` for every
+    /// well-formed entry before it is classified. Return true to skip that
+    /// entry entirely: it is counted only in `BulkOut.excluded`, occupies no
+    /// other bucket, and a skipped directory is never descended into.
+    /// `.None` disables exclusions.
+    exclude: Option<fn(str, str) -> bool> = .None
+}
+
+/// Outcome of one root walk. A plain value (no handles), so it can cross a
+/// task or process boundary if the caller serializes it.
+pub struct BulkOut {
+    /// Regular-file entries seen (hard-link duplicate entries included).
+    files: u64 = 0
+    /// The root when it was listed, plus every directory entry seen in a
+    /// listed directory (including shallow, depth-limited, and unreadable ones).
+    dirs: u64 = 0
+    /// Symlink entries seen; they are never followed.
+    links: u64 = 0
+    /// Entries of any other type (fifo, socket, device, ...).
+    others: u64 = 0
+    /// Allocated bytes of regular files, each hard-linked inode counted once.
+    bytes: u64 = 0
+    /// Allocated bytes skipped because the `(dev, inode)` was already counted.
+    dup_bytes: u64 = 0
+    /// Hard-link entries skipped as duplicates.
+    dup_files: u64 = 0
+    /// Directories whose open failed (all causes).
+    open_errors: u64 = 0
+    /// Directories whose open failed with permission denied.
+    open_denied: u64 = 0
+    /// Entries whose metadata carried an error.
+    entry_errors: u64 = 0
+    /// Failed getattrlistbulk calls (including a root that is not a directory).
+    bulk_errors: u64 = 0
+    /// Entries skipped by the caller's exclusion predicate.
+    excluded: u64 = 0
+    /// True when the root could not be walked for a non-permission reason:
+    /// its open failed with a kind other than `.Denied`, or a bulk call on it
+    /// failed.
+    failed: bool = false
+    /// Unreadable paths/entries, capped at `WalkOpts.max_errs` lines. Lines are
+    /// `"unreadable path: <dir>"` for open/bulk failures and
+    /// `"unreadable entry: <dir>/<name>"` (or `"unreadable entry in <dir>"`)
+    /// for entry metadata errors.
+    errs: Vec<str> = []
+    /// Multi-link inodes whose first occurrence was counted by this walk.
+    ml: Vec<WalkLink> = []
+}
+
+fn u32_at(b: [u8], at: u64) -> u32 {
+    let b0 = b[at].to_u32()
+    let b1 = b[at + 1u64].to_u32()
+    let b2 = b[at + 2u64].to_u32()
+    let b3 = b[at + 3u64].to_u32()
+    b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+}
+
+fn u64_at(b: [u8], at: u64) -> u64 {
+    let lo = u32_at(b, at).to_u64()
+    let hi = u32_at(b, at + 4u64).to_u64()
+    lo | (hi << 32u64)
+}
+
+fn note_err(mut st: BulkOut, line: str, max_errs: u64) {
+    if st.errs.len() < max_errs {
+        st.errs.push(line.clone())
+    }
+}
+
+fn attrlist() -> AttrList {
+    AttrList {
+        bitmapcount: ATTR_BIT_MAP_COUNT,
+        reserved: 0u16,
+        commonattr: ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_ERROR | ATTR_CMN_NAME | ATTR_CMN_DEVID | ATTR_CMN_OBJTYPE | ATTR_CMN_FILEID,
+        volattr: 0u32,
+        dirattr: 0u32,
+        fileattr: ATTR_FILE_LINKCOUNT | ATTR_FILE_ALLOCSIZE,
+        forkattr: 0u32,
+    }
+}
+
+fn walk_dir(dir: str, mut st: BulkOut, mut buf: [u8], depth: u64, mut seen: Map<str, bool>, opts: WalkOpts) needs { std.sys.Fs, fsmeta.Sys } {
+    if depth > opts.max_depth { return }
+    let raw = try {
+        let fd = std.sys.Fs.open(dir, std.sys.OpenHow.Read)?
+        std.os.into_raw(move fd)
+    } catch {
+        std.sys.IoError { kind, path: _ } => {
+            st.open_errors += 1u64
+            note_err(mut st, "unreadable path: ${dir}".clone(), opts.max_errs)
+            match kind {
+                .Denied => { st.open_denied += 1u64 }
+                _ => {
+                    if depth == 0u64 { st.failed = true }
+                }
+            }
+            return
+        }
+    }
+    let alist = attrlist()
+    let dirs = Vec.new<str>()
+    let listed = false
+    while true {
+        let n = try {
+            fsmeta.Sys.getattrlistbulk(raw, alist, mut buf, 0u64)?
+        } catch {
+            std.os.Errno { code: _ } => {
+                st.bulk_errors += 1u64
+                note_err(mut st, "unreadable path: ${dir}".clone(), opts.max_errs)
+                if depth == 0u64 { st.failed = true }
+                break
+            }
+        }
+        if !listed {
+            listed = true
+            // The root is the only directory that is never seen as an entry
+            // in a parent listing; every child directory was already counted
+            // when its parent's listing reported it.
+            if depth == 0u64 { st.dirs += 1u64 }
+        }
+        if n <= 0 { break }
+        let count = n.to_u64()
+        let pos = 0u64
+        let idx = 0u64
+        while idx < count {
+            let len = u32_at(buf, pos).to_u64()
+            if len == 0u64 { break }
+            if pos + len > buf.len() { break }
+            let common = u32_at(buf, pos + 4u64)
+            let filea = u32_at(buf, pos + 16u64)
+            let f = pos + 24u64
+            let err = 0u32
+            if (common & ATTR_CMN_ERROR) != 0u32 {
+                err = u32_at(buf, f)
+                f += 4u64
+            }
+            let name_start = 0u64
+            let name_len = 0u64
+            let have_name = false
+            if (common & ATTR_CMN_NAME) != 0u32 {
+                let off = u32_at(buf, f).to_i64()
+                let nlen = u32_at(buf, f + 4u64).to_u64()
+                if nlen > 0u64 {
+                    name_start = (f.to_i64() + off).to_u64()
+                    name_len = nlen - 1u64
+                    have_name = true
+                }
+                f += 8u64
+            }
+            let dev = 0u32
+            if (common & ATTR_CMN_DEVID) != 0u32 {
+                dev = u32_at(buf, f)
+                f += 4u64
+            }
+            let obj = 0u32
+            if (common & ATTR_CMN_OBJTYPE) != 0u32 {
+                obj = u32_at(buf, f)
+                f += 4u64
+            }
+            let fileid = 0u64
+            if (common & ATTR_CMN_FILEID) != 0u32 {
+                fileid = u64_at(buf, f)
+                f += 8u64
+            }
+            let linkcount = 1u32
+            if (filea & ATTR_FILE_LINKCOUNT) != 0u32 {
+                linkcount = u32_at(buf, f)
+                f += 4u64
+            }
+            let alloc_raw = 0i64
+            if (filea & ATTR_FILE_ALLOCSIZE) != 0u32 {
+                alloc_raw = u64_at(buf, f).to_i64()
+                f += 8u64
+            }
+            pos += len
+            idx += 1u64
+            if have_name && name_len == 2u64 && buf[name_start] == 46u8 && buf[name_start + 1u64] == 46u8 { continue }
+            if err != 0u32 {
+                st.entry_errors += 1u64
+                if have_name && name_len > 0u64 {
+                    let ens = std.text.from_utf8_lossy(buf[name_start..name_start + name_len])
+                    note_err(mut st, "unreadable entry: ${dir}/${ens}".clone(), opts.max_errs)
+                } else {
+                    note_err(mut st, "unreadable entry in ${dir}".clone(), opts.max_errs)
+                }
+                continue
+            }
+            if have_name && name_len == 1u64 && buf[name_start] == 46u8 { continue }
+            let skip = false
+            match opts.exclude {
+                .Some(pred) => {
+                    if have_name && name_len > 0u64 {
+                        let ns = std.text.from_utf8_lossy(buf[name_start..name_start + name_len])
+                        skip = pred(dir, ns)
+                    }
+                }
+                .None => { skip = false }
+            }
+            if skip {
+                st.excluded += 1u64
+                continue
+            }
+            if obj == OBJ_VREG {
+                st.files += 1u64
+                let alloc = if alloc_raw > 0i64 { alloc_raw.to_u64() } else { 0u64 }
+                if linkcount > 1u32 && fileid != 0u64 {
+                    let key = "${dev}|${fileid}".clone()
+                    if seen.contains(key) {
+                        st.dup_bytes += alloc
+                        st.dup_files += 1u64
+                    } else {
+                        seen.insert(key, true)
+                        st.bytes += alloc
+                        st.ml.push(WalkLink { dev: dev.to_u64(), fileid, alloc })
+                    }
+                } else {
+                    st.bytes += alloc
+                }
+            } else if obj == OBJ_VDIR {
+                st.dirs += 1u64
+                if !opts.shallow && depth + 1u64 <= opts.max_depth && have_name {
+                    let ns = std.text.from_utf8_lossy(buf[name_start..name_start + name_len])
+                    let child = "${dir}/${ns}"
+                    dirs.push(child)
+                }
+            } else if obj == OBJ_VLNK {
+                st.links += 1u64
+            } else {
+                st.others += 1u64
+            }
+        }
+    }
+    std.sys.Fs.close_quiet(std.os.from_raw(raw))
+    // Recurse after closing this directory's fd (depth-first, low fd pressure).
+    while dirs.len() > 0u64 {
+        let child = try { dirs.pop()? } catch { std.NotFound => break }
+        walk_dir(child, mut st, mut buf, depth + 1u64, mut seen, opts)
+    }
+}
+
+/// Walk one directory tree with the caller's `WalkOpts` (exclusions and
+/// limits), using one reused buffer and one walk-local hard-link map.
+pub fn walk_root(root: str, opts: WalkOpts) -> BulkOut needs { std.sys.Fs, fsmeta.Sys } {
+    let bsz = if opts.buf_size == 0u64 { DEFAULT_BUF_SIZE } else { opts.buf_size }
+    let bb = std.bytes.Bytes.new()
+    bb.resize(bsz, 0u8)
+    let buf = bb.slice_mut(0u64, bsz)
+    let st = BulkOut {}
+    let seen = Map.new<str, bool>()
+    walk_dir(root, mut st, mut buf, 0u64, mut seen, opts)
+    st
+}
+
+/// Walk one directory tree with default options (`WalkOpts {}`).
+pub fn walk(root: str) -> BulkOut needs { std.sys.Fs, fsmeta.Sys } {
+    walk_root(root, WalkOpts {})
+}
+
+/// Library version string.
 pub fn version() -> str { "0.1.0" }

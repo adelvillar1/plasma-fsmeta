@@ -1,0 +1,318 @@
+// fsmeta tests — boundary fixtures built fresh in a TempDir; expected numbers
+// come from tests/fixtures/oracle.py (Python stdlib, st_blocks * 512 on this
+// host's APFS volume) and are recorded in tests/fixtures/NOTES.md.
+//
+// Every test that plants the chmod-000 leaves restores their modes before the
+// TempDir closes (both explicitly before assertions and in a defer, LIFO with
+// the TempDir close registered first).
+namespace fsmeta.tests
+
+fn mkfile(path: str, n: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bb = std.bytes.Bytes.new()
+    bb.resize(n, 65u8)
+    std.sys.Fs.write_atomic(path.clone(), bb.slice_mut(0u64, n))?
+}
+
+fn sh_chmod(path: str, mode: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/chmod".clone())
+    std.sys.arg(mut cmd, mode.clone())
+    std.sys.arg(mut cmd, path.clone())
+    let out = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => return false }
+    match out.status {
+        std.sys.Exit.Code { code } => code == 0u8,
+        _ => false,
+    }
+}
+
+fn restore_fixture(tree: str) needs { std.sys.Process } {
+    let _ = sh_chmod("${tree}/locked".clone(), "700".clone())
+    let _ = sh_chmod("${tree}/no_read.bin".clone(), "600".clone())
+}
+
+/// Build the oracle fixture tree under `base` and return the `tree` path.
+/// The sibling `outside/` directory (65536-byte file) is the target of
+/// `tree/link_dir`; it must never be walked.
+fn plant_fixture(base: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let tree = "${base}/tree".clone()
+    let outside = "${base}/outside".clone()
+    std.sys.Fs.make_dir_all("${tree}/dir_a/dir_a1".clone())?
+    std.sys.Fs.make_dir_all("${tree}/dir_b".clone())?
+    std.sys.Fs.make_dir_all("${tree}/locked".clone())?
+    std.sys.Fs.make_dir_all(outside.clone())?
+
+    mkfile("${tree}/top_zero.bin".clone(), 0u64)?
+    mkfile("${tree}/top_small.bin".clone(), 1u64)?
+    mkfile("${tree}/top_4k.bin".clone(), 4096u64)?
+    mkfile("${tree}/top_5k.bin".clone(), 5000u64)?
+    mkfile("${tree}/no_read.bin".clone(), 2048u64)?
+    mkfile("${tree}/dir_a/a_8k.bin".clone(), 8192u64)?
+    mkfile("${tree}/dir_a/dir_a1/a1_3000.bin".clone(), 3000u64)?
+    mkfile("${tree}/dir_a/dir_a1/a1_empty.bin".clone(), 0u64)?
+    mkfile("${outside}/outside_big.bin".clone(), 65536u64)?
+
+    // hard-link group: three names, one inode (linkcount 3)
+    std.sys.Fs.link_os(std.path.OsPath.from_str("${tree}/top_4k.bin".clone()), std.path.OsPath.from_str("${tree}/dir_a/third_4k.bin".clone()))?
+    std.sys.Fs.link_os(std.path.OsPath.from_str("${tree}/top_4k.bin".clone()), std.path.OsPath.from_str("${tree}/dir_b/hard_4k.bin".clone()))?
+
+    // symlink entries: file target inside, directory target outside, dangling
+    std.sys.Fs.symlink("${tree}/top_5k.bin".clone(), "${tree}/link_file".clone())?
+    std.sys.Fs.symlink(outside.clone(), "${tree}/link_dir".clone())?
+    std.sys.Fs.symlink("${tree}/missing_target".clone(), "${tree}/link_dangling".clone())?
+
+    // unreadable leaves: chmod-000 directory and chmod-000 regular file
+    assert sh_chmod("${tree}/locked".clone(), "000".clone())
+    assert sh_chmod("${tree}/no_read.bin".clone(), "000".clone())
+    tree
+}
+
+/// Named exclusion predicate for the oracle's `exclude_dir_b_no_read` mode.
+fn skip_dir_b_and_no_read(parent: str, name: str) -> bool {
+    let _ = parent
+    name == "dir_b".clone() || name == "no_read.bin".clone()
+}
+
+test "walk: fixture totals match Python oracle; hardlinks dedupe by (dev, inode); symlinks not followed" {
+    provide { std.sys.Host, fsmeta.Sys } {
+        let td = std.r#test.TempDir.with_prefix("fsmeta-tree")?
+        let base = td.path().clone()
+        defer std.r#test.TempDir.close_quiet(move td)
+        let tree = plant_fixture(base.clone())?
+        defer restore_fixture(tree.clone())
+
+        let out = fsmeta.walk(tree.clone())
+        restore_fixture(tree.clone())
+
+        assert fsmeta.version() == "0.1.0"
+        // Oracle `default`: 10 files, 5 dirs, 3 links, 32768 allocated bytes,
+        // 2 hard-link duplicates skipping 8192 bytes, 1 unreadable dir.
+        assert out.files == 10u64
+        assert out.dirs == 5u64
+        assert out.links == 3u64
+        assert out.others == 0u64
+        assert out.bytes == 32768u64
+        assert out.dup_bytes == 8192u64
+        assert out.dup_files == 2u64
+        assert out.open_errors == 1u64
+        assert out.open_denied == 1u64
+        assert out.entry_errors == 0u64
+        assert out.bulk_errors == 0u64
+        assert out.excluded == 0u64
+        assert !out.failed
+
+        // The unreadable directory leaf is named; the chmod-000 regular file
+        // is still counted from metadata only (no content read).
+        assert out.errs.len() == 1u64
+        assert out.errs[0].clone() == "unreadable path: ${tree}/locked"
+
+        // One three-link inode counted once, keyed by (dev, inode).
+        assert out.ml.len() == 1u64
+        assert out.ml[0].alloc == 4096u64
+        let st = std.sys.Fs.lstat("${tree}/top_4k.bin".clone())?
+        assert st.nlink == 3u64
+        assert out.ml[0].dev == st.dev
+        assert out.ml[0].fileid == st.inode
+        assert out.ml[0].dev > 0u64 && out.ml[0].fileid > 0u64
+
+        // Symlinks are entries only: their targets are never followed.
+        assert std.sys.Fs.exists("${tree}/link_file".clone())?
+        assert std.sys.Fs.exists("${tree}/link_dir".clone())?
+    }
+}
+
+test "walk_root: shallow and max_depth limits match oracle" {
+    provide { std.sys.Host, fsmeta.Sys } {
+        let td = std.r#test.TempDir.with_prefix("fsmeta-limits")?
+        let base = td.path().clone()
+        defer std.r#test.TempDir.close_quiet(move td)
+        let tree = plant_fixture(base.clone())?
+        defer restore_fixture(tree.clone())
+
+        let shallow = fsmeta.walk_root(tree.clone(), fsmeta.WalkOpts { shallow: true })
+        let depth1 = fsmeta.walk_root(tree.clone(), fsmeta.WalkOpts { max_depth: 1u64 })
+        let depth0 = fsmeta.walk_root(tree.clone(), fsmeta.WalkOpts { max_depth: 0u64 })
+        restore_fixture(tree.clone())
+
+        // Oracle `shallow`: root files only; no descent, so locked is never opened.
+        assert shallow.files == 5u64
+        assert shallow.dirs == 4u64
+        assert shallow.links == 3u64
+        assert shallow.bytes == 20480u64
+        assert shallow.dup_files == 0u64
+        assert shallow.dup_bytes == 0u64
+        assert shallow.open_errors == 0u64
+        assert shallow.open_denied == 0u64
+        assert shallow.errs.len() == 0u64
+        assert shallow.ml.len() == 1u64
+
+        // Oracle `max_depth_1`: dir_a/dir_b listed; dir_a1 seen but not opened.
+        assert depth1.files == 8u64
+        assert depth1.dirs == 5u64
+        assert depth1.links == 3u64
+        assert depth1.bytes == 28672u64
+        assert depth1.dup_files == 2u64
+        assert depth1.dup_bytes == 8192u64
+        assert depth1.open_errors == 1u64
+        assert depth1.open_denied == 1u64
+        assert depth1.errs.len() == 1u64
+        assert depth1.errs[0].clone() == "unreadable path: ${tree}/locked"
+
+        // Oracle `max_depth_0`: root listed, child dirs counted, none opened.
+        assert depth0.files == 5u64
+        assert depth0.dirs == 4u64
+        assert depth0.links == 3u64
+        assert depth0.bytes == 20480u64
+        assert depth0.dup_files == 0u64
+        assert depth0.open_errors == 0u64
+        assert depth0.errs.len() == 0u64
+    }
+}
+
+test "walk_root: injected exclusions prune entries and subtrees" {
+    provide { std.sys.Host, fsmeta.Sys } {
+        let td = std.r#test.TempDir.with_prefix("fsmeta-exclude")?
+        let base = td.path().clone()
+        defer std.r#test.TempDir.close_quiet(move td)
+        let tree = plant_fixture(base.clone())?
+        defer restore_fixture(tree.clone())
+
+        // Named predicate: drop dir_b subtree and the chmod-000 file.
+        let ex = fsmeta.walk_root(tree.clone(), fsmeta.WalkOpts {
+            exclude: .Some(skip_dir_b_and_no_read),
+        })
+        // Closure with both callback arguments: drop only dir_a/a_8k.bin.
+        let one = fsmeta.walk_root(tree.clone(), fsmeta.WalkOpts {
+            exclude: .Some({ parent, name => parent.ends_with("/dir_a".clone()) && name == "a_8k.bin".clone() }),
+        })
+        restore_fixture(tree.clone())
+
+        // Oracle `exclude_dir_b_no_read`: 2 entries excluded, 8 files, 4 dirs,
+        // 28672 bytes, one remaining hard-link duplicate (4096).
+        assert ex.excluded == 2u64
+        assert ex.files == 8u64
+        assert ex.dirs == 4u64
+        assert ex.links == 3u64
+        assert ex.bytes == 28672u64
+        assert ex.dup_files == 1u64
+        assert ex.dup_bytes == 4096u64
+        assert ex.open_errors == 1u64
+        assert ex.open_denied == 1u64
+        assert ex.errs.len() == 1u64
+        assert ex.ml.len() == 1u64
+
+        // Parent+name predicate: 1 file excluded, 8192 bytes removed.
+        assert one.excluded == 1u64
+        assert one.files == 9u64
+        assert one.dirs == 5u64
+        assert one.links == 3u64
+        assert one.bytes == 24576u64
+        assert one.dup_files == 2u64
+        assert one.dup_bytes == 8192u64
+        assert one.open_errors == 1u64
+    }
+}
+
+test "walk_root: max_errs caps error lines; buf_size batches to the same totals" {
+    provide { std.sys.Host, fsmeta.Sys } {
+        let td = std.r#test.TempDir.with_prefix("fsmeta-opts")?
+        let base = td.path().clone()
+        defer std.r#test.TempDir.close_quiet(move td)
+        let tree = plant_fixture(base.clone())?
+        defer restore_fixture(tree.clone())
+
+        let capped = fsmeta.walk_root(tree.clone(), fsmeta.WalkOpts { max_errs: 0u64 })
+        // 256-byte buffer holds about three records, so root + dirs run
+        // multiple getattrlistbulk batches; totals must match the oracle.
+        let small = fsmeta.walk_root(tree.clone(), fsmeta.WalkOpts { buf_size: 256u64 })
+        let zero_buf = fsmeta.walk_root(tree.clone(), fsmeta.WalkOpts { buf_size: 0u64 })
+        restore_fixture(tree.clone())
+
+        // Oracle `max_errs_0`: same counts, errs suppressed.
+        assert capped.open_errors == 1u64
+        assert capped.open_denied == 1u64
+        assert capped.errs.len() == 0u64
+        assert capped.files == 10u64
+        assert capped.bytes == 32768u64
+
+        // Batching preserves totals on both the tiny explicit buffer and 0 (default).
+        assert small.files == 10u64
+        assert small.dirs == 5u64
+        assert small.links == 3u64
+        assert small.bytes == 32768u64
+        assert small.dup_files == 2u64
+        assert small.dup_bytes == 8192u64
+        assert small.open_errors == 1u64
+        assert small.errs.len() == 1u64
+
+        assert zero_buf.files == 10u64
+        assert zero_buf.dirs == 5u64
+        assert zero_buf.links == 3u64
+        assert zero_buf.bytes == 32768u64
+        assert zero_buf.dup_files == 2u64
+        assert zero_buf.dup_bytes == 8192u64
+        assert zero_buf.open_errors == 1u64
+        assert zero_buf.errs.len() == 1u64
+    }
+}
+
+test "walk_root: buffer too small reports a bulk error and failed root" {
+    provide { std.sys.Host, fsmeta.Sys } {
+        let td = std.r#test.TempDir.with_prefix("fsmeta-smallbuf")?
+        let base = td.path().clone()
+        defer std.r#test.TempDir.close_quiet(move td)
+        let tree = plant_fixture(base.clone())?
+        defer restore_fixture(tree.clone())
+
+        let out = fsmeta.walk_root(tree.clone(), fsmeta.WalkOpts { buf_size: 64u64 })
+        restore_fixture(tree.clone())
+
+        assert out.files == 0u64
+        assert out.dirs == 0u64
+        assert out.bytes == 0u64
+        assert out.bulk_errors == 1u64
+        assert out.failed
+        assert out.errs.len() == 1u64
+        assert out.errs[0].clone() == "unreadable path: ${tree}"
+    }
+}
+
+test "walk_root: missing, regular-file, and unreadable roots" {
+    provide { std.sys.Host, fsmeta.Sys } {
+        let td = std.r#test.TempDir.with_prefix("fsmeta-roots")?
+        let base = td.path().clone()
+        defer std.r#test.TempDir.close_quiet(move td)
+        let tree = plant_fixture(base.clone())?
+        defer restore_fixture(tree.clone())
+
+        let missing = fsmeta.walk_root("${tree}/missing".clone(), fsmeta.WalkOpts {})
+        let file_root = fsmeta.walk_root("${tree}/top_5k.bin".clone(), fsmeta.WalkOpts {})
+        let locked_root = fsmeta.walk_root("${tree}/locked".clone(), fsmeta.WalkOpts {})
+        restore_fixture(tree.clone())
+
+        // Missing root: open error, non-permission -> failed.
+        assert missing.open_errors == 1u64
+        assert missing.open_denied == 0u64
+        assert missing.failed
+        assert missing.files == 0u64
+        assert missing.dirs == 0u64
+        assert missing.errs.len() == 1u64
+        assert missing.errs[0].clone() == "unreadable path: ${tree}/missing"
+
+        // Regular-file root: opens, but getattrlistbulk on it fails -> bulk error.
+        assert file_root.bulk_errors == 1u64
+        assert file_root.failed
+        assert file_root.files == 0u64
+        assert file_root.dirs == 0u64
+        assert file_root.errs.len() == 1u64
+        assert file_root.errs[0].clone() == "unreadable path: ${tree}/top_5k.bin"
+
+        // Unreadable root: permission denial, named, not `failed` (it is denied).
+        assert locked_root.open_errors == 1u64
+        assert locked_root.open_denied == 1u64
+        assert locked_root.bulk_errors == 0u64
+        assert !locked_root.failed
+        assert locked_root.files == 0u64
+        assert locked_root.dirs == 0u64
+        assert locked_root.errs.len() == 1u64
+        assert locked_root.errs[0].clone() == "unreadable path: ${tree}/locked"
+    }
+}

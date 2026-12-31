@@ -1,4 +1,7 @@
+// fsmeta — generic macOS metadata walker over libSystem getattrlistbulk(2).
+// FFI needs only the libSystem symbol; no C sources or frameworks are linked.
 Package {
     name: "fsmeta"
     version: "0.1.0"
+    ffi: Ffi { symbols: ["getattrlistbulk"] }
 }
