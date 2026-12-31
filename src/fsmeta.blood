@@ -1,0 +1,4 @@
+namespace fsmeta
+
+/// Placeholder — implementation to be filled by the library task.
+pub fn version() -> str { "0.1.0" }

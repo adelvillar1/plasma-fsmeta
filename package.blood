@@ -1,0 +1,4 @@
+Package {
+    name: "fsmeta"
+    version: "0.1.0"
+}
